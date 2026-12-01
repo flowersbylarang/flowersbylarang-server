@@ -70,6 +70,20 @@ adminRouter.get("/workspace", asyncHandler(async (_request, response) => {
   } });
 }));
 
+// Lightweight screen resources for admin clients that only need one section.
+adminRouter.get("/screen/:resource", asyncHandler(async (request, response) => {
+  const resource = String(request.params.resource);
+  const routes: Record<string, string> = {
+    orders: "/orders", requests: "/custom-requests", enquiries: "/enquiries",
+    reviews: "/reviews", products: "/products", categories: "/categories",
+    addons: "/add-ons", delivery: "/delivery-areas", announcements: "/announcements",
+    promotions: "/promotions", website: "/store-settings", staff: "/staff",
+  };
+  const path = routes[resource];
+  if (!path) throw new HttpError(404, "ADMIN_RESOURCE_NOT_FOUND", "Admin resource not found.");
+  response.redirect(307, `/api/admin${path}`);
+}));
+
 adminRouter.get("/orders", asyncHandler(async (request, response) => {
   const filter: Record<string, unknown> = {};
   if (request.query.paymentStatus) filter.paymentStatus = request.query.paymentStatus;
