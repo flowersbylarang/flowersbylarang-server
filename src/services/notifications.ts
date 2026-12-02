@@ -14,21 +14,25 @@ export async function notifyAdmins(input: {
   entityId: string;
   title: string;
   message: string;
+  emailHtml?: string;
+  emailText?: string;
 }) {
+  const { emailHtml, emailText, ...notificationInput } = input;
   const admins = await AdminUser.find({ status: "active" }).select("email");
   const channels = [{ channel: "dashboard", status: "sent", sentAt: new Date() }, {
     channel: "email",
     status: resend && env.RESEND_FROM_EMAIL && admins.length ? "pending" : "failed",
     errorCode: resend && env.RESEND_FROM_EMAIL && admins.length ? undefined : "EMAIL_NOT_CONFIGURED",
   }];
-  const notification = await AdminNotification.create({ ...input, channels });
+  const notification = await AdminNotification.create({ ...notificationInput, channels });
 
   if (resend && env.RESEND_FROM_EMAIL && admins.length) {
     const result = await resend.emails.send({
       from: env.RESEND_FROM_EMAIL,
       to: admins.map((admin) => admin.email),
       subject: input.title,
-      html: `<p>${escapeHtml(input.message)}</p>`,
+      html: emailHtml ?? `<p>${escapeHtml(input.message)}</p>`,
+      text: emailText ?? input.message,
     });
     const error = result.error;
     await AdminNotification.updateOne({ _id: notification._id, "channels.channel": "email" }, {

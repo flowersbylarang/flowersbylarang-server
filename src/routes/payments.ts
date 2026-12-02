@@ -251,6 +251,61 @@ function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character]!);
 }
 
+function formatNaira(kobo: number) {
+  return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(kobo / 100);
+}
+
+function buildPaymentNotificationEmail(order: any, attempt: any) {
+  const safe = (value: unknown) => escapeHtml(String(value ?? ""));
+  const itemLines = order.items.map((item: any) => {
+    const details = [item.sizeName, ...(item.addOns ?? []).map((addOn: any) => `Add-on: ${addOn.name}`)].filter(Boolean).join(" · ");
+    const lineTotal = item.lineSubtotalKobo - item.lineDiscountKobo;
+    return {
+      html: `<tr><td style="padding:12px 0;border-bottom:1px solid #e7ece8"><strong>${safe(item.quantity)} × ${safe(item.productName)}</strong>${details ? `<br><span style="color:#687772;font-size:12px">${safe(details)}</span>` : ""}</td><td align="right" style="padding:12px 0;border-bottom:1px solid #e7ece8;white-space:nowrap">${formatNaira(lineTotal)}</td></tr>`,
+      text: `${item.quantity} × ${item.productName}${details ? ` (${details})` : ""} — ${formatNaira(lineTotal)}`,
+    };
+  });
+  const isPickup = order.fulfillment === "pickup";
+  const fulfillmentDetails = isPickup
+    ? order.delivery?.pickupAddress || "Pickup"
+    : [order.delivery?.city, order.delivery?.areaName, order.delivery?.address].filter(Boolean).join(" · ");
+  const paidAt = order.paidAt
+    ? new Intl.DateTimeFormat("en-NG", { dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Lagos" }).format(order.paidAt)
+    : "Confirmed";
+  const method = attempt.method === "bank_transfer" ? "Bank transfer" : attempt.method === "card" ? "Card" : attempt.providerChannel || "Paystack";
+  const orderTotal = formatNaira(order.amounts.totalKobo);
+  const customerPaid = formatNaira(attempt.customerPaidKobo ?? order.amounts.totalKobo);
+  const fee = attempt.gatewayFeeKobo == null ? "" : `<tr><td style="padding:6px 0;color:#687772">Paystack processing fee</td><td align="right" style="padding:6px 0">${formatNaira(attempt.gatewayFeeKobo)}</td></tr>`;
+  const feeText = attempt.gatewayFeeKobo == null ? "" : `Paystack processing fee: ${formatNaira(attempt.gatewayFeeKobo)}\n`;
+  const customerNote = order.customerNote?.trim();
+  const html = `<!doctype html><html><body style="margin:0;background:#f5f6f3;font-family:Arial,Helvetica,sans-serif;color:#173b39"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:28px 12px;background:#f5f6f3"><tr><td align="center"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#fff;border:1px solid #e3e9e4;border-radius:16px;overflow:hidden"><tr><td style="padding:24px 28px;background:#07555a;color:#fff"><p style="margin:0 0 8px;font-size:11px;font-weight:bold;letter-spacing:1.4px;text-transform:uppercase;color:#d5e7df">Payment confirmed · ${safe(paidAt)}</p><h1 style="margin:0;font-family:Georgia,serif;font-size:27px;font-weight:normal">New paid order</h1><p style="margin:8px 0 0;font-size:14px;color:#e5efea">Reference <strong>${safe(order.reference)}</strong></p></td></tr><tr><td style="padding:24px 28px"><h2 style="margin:0 0 12px;font-size:16px">Order items</h2><table role="presentation" width="100%" cellspacing="0" cellpadding="0">${itemLines.map((line: { html: string }) => line.html).join("")}</table><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:14px"><tr><td style="padding:6px 0;color:#687772">Items subtotal</td><td align="right" style="padding:6px 0">${formatNaira(order.amounts.itemsSubtotalKobo)}</td></tr><tr><td style="padding:6px 0;color:#687772">Discount</td><td align="right" style="padding:6px 0">−${formatNaira(order.amounts.discountKobo)}</td></tr><tr><td style="padding:6px 0;color:#687772">${isPickup ? "Pickup" : "Delivery"}</td><td align="right" style="padding:6px 0">${formatNaira(order.amounts.deliveryFeeKobo)}</td></tr><tr><td style="padding:10px 0;border-top:1px solid #dfe6e1;font-weight:bold">Order total</td><td align="right" style="padding:10px 0;border-top:1px solid #dfe6e1;font-weight:bold">${orderTotal}</td></tr><tr><td style="padding:6px 0;color:#687772">Customer paid via ${safe(method)}</td><td align="right" style="padding:6px 0">${customerPaid}</td></tr>${fee}</table><h2 style="margin:24px 0 10px;font-size:16px">Customer</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.8"><strong>${safe(order.customer.name)}</strong><br><a href="mailto:${encodeURIComponent(order.customer.email)}" style="color:#07555a">${safe(order.customer.email)}</a><br><a href="tel:${encodeURIComponent(order.customer.phone)}" style="color:#07555a">${safe(order.customer.phone)}</a></p><h2 style="margin:24px 0 10px;font-size:16px">${isPickup ? "Pickup" : "Delivery"}</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.8">${safe(fulfillmentDetails || (isPickup ? "Pickup address not recorded" : "Delivery address not recorded"))}<br>Preferred date: <strong>${safe(order.preferredDate)}</strong></p>${customerNote ? `<h2 style="margin:24px 0 8px;font-size:16px">Customer note</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.7">${safe(customerNote)}</p>` : ""}<p style="margin:24px 0 0;padding-top:16px;border-top:1px solid #e7ece8;color:#687772;font-size:12px;line-height:1.6">This payment was confirmed by Paystack. The order is now ready for the team to process.</p></td></tr></table></td></tr></table></body></html>`;
+  const text = [
+    `PAYMENT CONFIRMED — ${order.reference}`,
+    `Paid at: ${paidAt}`,
+    "",
+    "ORDER ITEMS",
+    ...itemLines.map((line: { text: string }) => line.text),
+    "",
+    `Items subtotal: ${formatNaira(order.amounts.itemsSubtotalKobo)}`,
+    `Discount: ${formatNaira(order.amounts.discountKobo)}`,
+    `${isPickup ? "Pickup" : "Delivery"}: ${formatNaira(order.amounts.deliveryFeeKobo)}`,
+    `Order total: ${orderTotal}`,
+    `Customer paid via ${method}: ${customerPaid}`,
+    feeText.trim(),
+    "",
+    "CUSTOMER",
+    order.customer.name,
+    order.customer.email,
+    order.customer.phone,
+    "",
+    isPickup ? "PICKUP" : "DELIVERY",
+    fulfillmentDetails || (isPickup ? "Pickup address not recorded" : "Delivery address not recorded"),
+    `Preferred date: ${order.preferredDate}`,
+    ...(customerNote ? ["", `Customer note: ${customerNote}`] : []),
+  ].filter(Boolean).join("\n");
+  return { html, text };
+}
+
 async function sendOrderConfirmationEmail(order: any) {
   if (order.trackingEmailSentAt || !env.RESEND_API_KEY || !env.RESEND_FROM_EMAIL) return false;
   const trackingToken = randomBytes(32).toString("base64url");
@@ -340,12 +395,15 @@ async function settleVerifiedPayment(reference: string) {
     order.paidAt = new Date();
     await order.save();
     if (order.customRequestId) await CustomBouquetRequest.updateOne({ _id: order.customRequestId }, { $set: { status: "paid" } });
+    const paymentEmail = buildPaymentNotificationEmail(order, attempt);
     await notifyAdmins({
       type: "payment_succeeded",
       entityType: "order",
       entityId: order.id,
       title: `Payment received for order ${order.reference}`,
       message: `${order.customer.name}'s order has been paid through Paystack.`,
+      emailHtml: paymentEmail.html,
+      emailText: paymentEmail.text,
     });
   }
   if (order.paymentStatus === "paid" && !order.trackingEmailSentAt) await sendOrderConfirmationEmail(order);
