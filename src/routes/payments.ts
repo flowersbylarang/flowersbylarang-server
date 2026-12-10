@@ -29,13 +29,6 @@ function configuredForPayments() {
   if (!env.PAYSTACK_SECRET_KEY) throw new HttpError(503, "PAYMENTS_UNAVAILABLE", "Online payments are not configured yet.");
 }
 
-function validateOpenHours() {
-  const now = DateTime.now().setZone("Africa/Lagos");
-  if (now.weekday === 7 || now.hour < 9 || now.hour >= 19) {
-    throw new HttpError(403, "SHOP_CLOSED", "Orders can be placed Monday to Saturday, 9am–7pm Lagos time.");
-  }
-}
-
 function koboToNaira(amountKobo: number) {
   return amountKobo / 100;
 }
@@ -107,7 +100,6 @@ async function initializePaystack(input: { email: string; amountKobo: number; re
 
 paymentRouter.post("/orders", asyncHandler(async (request, response) => {
   configuredForPayments();
-  validateOpenHours();
   const parsed = checkoutSchema.safeParse(request.body);
   if (!parsed.success) throw new HttpError(400, "INVALID_CHECKOUT", "Check the order details and try again.", parsed.error.flatten());
   const today = DateTime.now().setZone("Africa/Lagos").toISODate()!;
@@ -191,7 +183,6 @@ paymentRouter.get("/custom-quotes/:token", asyncHandler(async (request, response
 
 paymentRouter.post("/custom-quotes/:token/accept", asyncHandler(async (request, response) => {
   configuredForPayments();
-  validateOpenHours();
   const tokenHash = hashSecret(String(request.params.token));
   const customRequest = await CustomBouquetRequest.findOne({ "quote.tokenHash": tokenHash, "quote.expiresAt": { $gt: new Date() }, status: "quoted" });
   if (!customRequest) throw new HttpError(404, "QUOTE_UNAVAILABLE", "This quote has expired or is no longer available.");
