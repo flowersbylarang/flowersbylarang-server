@@ -8,7 +8,7 @@ import { hashSecret, makeReference, makeSecret } from "../lib/reference.js";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { HttpError } from "../middleware/errorHandler.js";
 import { requireAdmin } from "../middleware/requireAdmin.js";
-import { AddOn, AdminNotification, AdminUser, Announcement, Category, CustomBouquetRequest, DeliveryArea, Enquiry, Order, PaymentAttempt, Product, Promotion, Review, StoreSettings } from "../models/index.js";
+import { AddOn, AdminNotification, AdminUser, Announcement, Category, CustomBouquetRequest, DeliveryArea, DeliveryState, Enquiry, Order, PaymentAttempt, Product, Promotion, Review, StoreSettings } from "../models/index.js";
 import { PRODUCT_OCCASIONS } from "../models/Catalog.js";
 
 export const adminRouter = Router();
@@ -31,7 +31,7 @@ adminRouter.get("/dashboard", asyncHandler(async (_request, response) => {
 }));
 
 adminRouter.get("/workspace", asyncHandler(async (_request, response) => {
-  const [orders, requests, enquiries, reviews, products, categories, addOns, areas, announcements, promotions, settings, staff] = await Promise.all([
+  const [orders, requests, enquiries, reviews, products, categories, addOns, areas, deliveryStates, announcements, promotions, settings, staff] = await Promise.all([
     Order.find().sort({ createdAt: -1 }).limit(200),
     CustomBouquetRequest.find().sort({ createdAt: -1 }).limit(200).select("-quote.tokenHash"),
     Enquiry.find().sort({ createdAt: -1 }).limit(300),
@@ -40,21 +40,24 @@ adminRouter.get("/workspace", asyncHandler(async (_request, response) => {
     Category.find().sort({ name: 1 }),
     AddOn.find().sort({ name: 1 }),
     DeliveryArea.find().sort({ city: 1, name: 1 }),
+    DeliveryState.find(),
     Announcement.find().sort({ position: 1, createdAt: -1 }),
     Promotion.find().populate("productId", "name slug").sort({ startsAt: -1 }),
     StoreSettings.findOne({ key: "store" }),
     AdminUser.find().select("name email status").sort({ createdAt: 1 }),
   ]);
-  const zoneMap = new Map<string, { id: string; state: string; fee: number | null; towns: { id: string; name: string; deliverable: boolean; fee: number }[] }>();
+  const zoneMap = new Map<string, { id: string; state: string; fee: number | null; carDeliveryFeeMin: number | null; carDeliveryFeeMax: number | null; towns: { id: string; name: string; deliverable: boolean; fee: number; carDeliveryFeeMin: number | null; carDeliveryFeeMax: number | null; carDeliveryRangeIsOverride: boolean }[] }>();
+  const deliveryStateMap = new Map(deliveryStates.map((item: any) => [item.stateOrTerritory, item]));
   for (const area of areas) {
     const state = area.stateOrTerritory || area.city;
-    const current = zoneMap.get(state) ?? { id: state, state, fee: null, towns: [] as { id: string; name: string; deliverable: boolean; fee: number }[] };
-    current.towns.push({ id: area.id, name: area.name, deliverable: area.deliverable, fee: toNaira(area.feeKobo) });
+    const stateRange = deliveryStateMap.get(state) as any;
+    const current = zoneMap.get(state) ?? { id: state, state, fee: null, carDeliveryFeeMin: stateRange?.carDeliveryFeeMinKobo == null ? null : toNaira(stateRange.carDeliveryFeeMinKobo), carDeliveryFeeMax: stateRange?.carDeliveryFeeMaxKobo == null ? null : toNaira(stateRange.carDeliveryFeeMaxKobo), towns: [] as { id: string; name: string; deliverable: boolean; fee: number; carDeliveryFeeMin: number | null; carDeliveryFeeMax: number | null; carDeliveryRangeIsOverride: boolean }[] };
+    current.towns.push({ id: area.id, name: area.name, deliverable: area.deliverable, fee: toNaira(area.feeKobo), carDeliveryFeeMin: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMinKobo != null ? toNaira(area.carDeliveryFeeMinKobo) : null, carDeliveryFeeMax: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMaxKobo != null ? toNaira(area.carDeliveryFeeMaxKobo) : null, carDeliveryRangeIsOverride: Boolean(area.carDeliveryRangeIsOverride) });
     zoneMap.set(state, current);
   }
   const statusLabels: Record<string, string> = { new: "New", preparing: "Preparing", ready_for_pickup: "Ready for pickup", out_for_delivery: "Out for delivery", completed: "Completed", pending: "Awaiting payment", paid: "Paid", failed: "Payment failed", expired: "Payment failed", reviewing: "Reviewing", quoted: "Quote sent", accepted: "Quote sent", closed: "Closed", replied: "Replied", published: "Published", declined: "Declined" };
   response.json({ data: {
-    orders: orders.map((order) => ({ id: order.id, reference: order.reference, name: order.customer.name, phone: order.customer.phone, email: order.customer.email, city: order.delivery.city ?? "", area: order.delivery.areaName ?? "", address: order.delivery.address ?? order.delivery.pickupAddress ?? "", fulfillment: order.fulfillment === "delivery" ? "Delivery" : "Pickup", date: order.preferredDate, created: order.createdAt, total: toNaira(order.amounts.totalKobo), payment: order.reconciliationStatus === "needed" ? "Needs review" : statusLabels[order.paymentStatus], status: statusLabels[order.fulfillmentStatus], items: order.items.map((item: any) => `${item.quantity} × ${item.productName}${item.sizeName ? ` · ${item.sizeName}` : ""}`), note: order.customerNote })),
+    orders: orders.map((order) => ({ id: order.id, reference: order.reference, name: order.customer.name, phone: order.customer.phone, email: order.customer.email, city: order.delivery.city ?? "", area: order.delivery.areaName ?? "", address: order.delivery.address ?? order.delivery.pickupAddress ?? "", fulfillment: order.fulfillment === "delivery" ? "Delivery" : "Pickup", requiresCarDelivery: Boolean(order.delivery.requiresCarDelivery), estimatedFeeMin: order.delivery.estimatedFeeMinKobo == null ? null : toNaira(order.delivery.estimatedFeeMinKobo), estimatedFeeMax: order.delivery.estimatedFeeMaxKobo == null ? null : toNaira(order.delivery.estimatedFeeMaxKobo), date: order.preferredDate, created: order.createdAt, total: toNaira(order.amounts.totalKobo), payment: order.reconciliationStatus === "needed" ? "Needs review" : statusLabels[order.paymentStatus], status: statusLabels[order.fulfillmentStatus], items: order.items.map((item: any) => `${item.quantity} × ${item.productName}${item.sizeName ? ` · ${item.sizeName}` : ""}`), note: order.customerNote })),
     products: products.map((product) => ({ id: product.id, name: product.name, category: (product.categoryId as any)?.name ?? "", categoryId: (product.categoryId as any)?.id ?? "", price: toNaira(product.sizes[0]?.priceKobo ?? 0), image: product.images[0]?.secureUrl ?? "", images: product.images.map((image: any) => image.secureUrl), imagePublicIds: product.images.map((image: any) => image.cloudinaryPublicId ?? ""), description: product.description, occasions: product.occasions ?? [], status: product.status === "published" ? "Published" : "Draft", sizes: product.sizes.map((size: any) => ({ name: size.name, price: toNaira(size.priceKobo), inStock: size.inStock })), addOnIds: product.addOnIds.map((item: any) => item.id) })),
     requests: requests.map((item) => ({ id: item.id, name: item.customer.name, phone: item.customer.phone, email: item.customer.email, city: item.delivery?.city ?? "", area: item.delivery?.areaName ?? "", date: item.preferredDate, flowers: item.requestedFlowers, notes: item.notes, status: statusLabels[item.status], quote: item.quote?.bouquetAmountKobo ? toNaira(item.quote.bouquetAmountKobo) : 0 })),
     enquiries: enquiries.map((item) => ({ id: item.id, name: item.name, email: item.email, phone: item.phone ?? "", topic: item.topic, message: item.message, created: item.createdAt, status: statusLabels[item.status] })),
@@ -64,7 +67,7 @@ adminRouter.get("/workspace", asyncHandler(async (_request, response) => {
     promotions: promotions.map((item) => ({ id: item.id, name: item.name, type: item.type === "percentage" ? "Percentage" : "Fixed amount", amount: item.type === "percentage" ? item.amount : toNaira(item.amount), starts: item.startsAt, ends: item.endsAt, product: (item.productId as any)?.name ?? "", productId: (item.productId as any)?.id, active: item.active })),
     categories: categories.filter((category) => category.active).map((category) => category.name),
     categoryRecords: categories.map((category) => ({ id: category.id, name: category.name, active: category.active })),
-    addons: addOns.map((item) => ({ id: item.id, name: item.name, price: toNaira(item.priceKobo), active: item.active })),
+    addons: addOns.map((item) => ({ id: item.id, name: item.name, price: toNaira(item.priceKobo), active: item.active, requiresCarDelivery: Boolean(item.requiresCarDelivery) })),
     settings: settings ? { phone: settings.phone, email: settings.email, address: settings.address, hours: `${settings.hours.openTime}–${settings.hours.closeTime}`, faqs: settings.faqs.map((faq: any) => `${faq.question} — ${faq.answer}`).join("\n"), policies: settings.policies, customStartingPrice: settings.customStartingPriceKobo == null ? null : toNaira(settings.customStartingPriceKobo) } : { phone: "", email: "", address: "", hours: "09:00–19:00", faqs: "", policies: "", customStartingPrice: null },
     staff: staff.map((member) => ({ id: member.id, name: member.name, email: member.email, status: member.status === "active" ? "Active" : member.status === "invited" ? "Invite pending" : "Disabled", initials: member.name.split(/\s+/).map((part: string) => part[0]).join("").slice(0, 2).toUpperCase() })),
   } });
@@ -344,42 +347,56 @@ adminRouter.delete("/products/:id", asyncHandler(async (request, response) => {
 
 adminRouter.get("/add-ons", asyncHandler(async (_request, response) => {
   const addOns = await AddOn.find().sort({ name: 1 });
-  response.json({ data: addOns.map((item) => ({ id: item.id, name: item.name, price: toNaira(item.priceKobo), active: item.active })) });
+  response.json({ data: addOns.map((item) => ({ id: item.id, name: item.name, price: toNaira(item.priceKobo), active: item.active, requiresCarDelivery: Boolean(item.requiresCarDelivery) })) });
 }));
 adminRouter.post("/add-ons", asyncHandler(async (request, response) => {
-  const parsed = z.object({ name: z.string().trim().min(2).max(100), price: z.number().min(0) }).safeParse(request.body);
+  const parsed = z.object({ name: z.string().trim().min(2).max(100), price: z.number().min(0), requiresCarDelivery: z.boolean().default(false) }).safeParse(request.body);
   if (!parsed.success) throw new HttpError(400, "INVALID_ADD_ON", "Check the add-on details.");
-  const addOn = await AddOn.create({ name: parsed.data.name, slug: slugify(parsed.data.name), priceKobo: toKobo(parsed.data.price) });
-  response.status(201).json({ data: { id: addOn.id, name: addOn.name, price: toNaira(addOn.priceKobo), active: addOn.active } });
+  const addOn = await AddOn.create({ name: parsed.data.name, slug: slugify(parsed.data.name), priceKobo: toKobo(parsed.data.price), requiresCarDelivery: parsed.data.requiresCarDelivery });
+  response.status(201).json({ data: { id: addOn.id, name: addOn.name, price: toNaira(addOn.priceKobo), active: addOn.active, requiresCarDelivery: Boolean(addOn.requiresCarDelivery) } });
 }));
 adminRouter.patch("/add-ons/:id", asyncHandler(async (request, response) => {
-  const parsed = z.object({ name: z.string().trim().min(2).max(100).optional(), price: z.number().min(0).optional(), active: z.boolean().optional() }).strict().safeParse(request.body);
+  const parsed = z.object({ name: z.string().trim().min(2).max(100).optional(), price: z.number().min(0).optional(), active: z.boolean().optional(), requiresCarDelivery: z.boolean().optional() }).strict().safeParse(request.body);
   if (!parsed.success) throw new HttpError(400, "INVALID_ADD_ON", "Check the add-on details.");
   const update = { ...parsed.data, ...(parsed.data.name ? { slug: slugify(parsed.data.name) } : {}), ...(parsed.data.price === undefined ? {} : { priceKobo: toKobo(parsed.data.price) }) };
   delete (update as Record<string, unknown>).price;
   const addOn = await AddOn.findByIdAndUpdate(request.params.id, { $set: update }, { new: true, runValidators: true });
   if (!addOn) throw new HttpError(404, "ADD_ON_NOT_FOUND", "Add-on not found.");
-  response.json({ data: { id: addOn.id, name: addOn.name, price: toNaira(addOn.priceKobo), active: addOn.active } });
+  response.json({ data: { id: addOn.id, name: addOn.name, price: toNaira(addOn.priceKobo), active: addOn.active, requiresCarDelivery: Boolean(addOn.requiresCarDelivery) } });
 }));
 
 adminRouter.get("/delivery-areas", asyncHandler(async (_request, response) => {
   const areas = await DeliveryArea.find().sort({ city: 1, name: 1 });
-  response.json({ data: areas.map((area) => ({ id: area.id, city: area.city, stateOrTerritory: area.stateOrTerritory, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable })) });
+  response.json({ data: areas.map((area) => ({ id: area.id, city: area.city, stateOrTerritory: area.stateOrTerritory, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable, carDeliveryFeeMin: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMinKobo != null ? toNaira(area.carDeliveryFeeMinKobo) : null, carDeliveryFeeMax: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMaxKobo != null ? toNaira(area.carDeliveryFeeMaxKobo) : null, carDeliveryRangeIsOverride: Boolean(area.carDeliveryRangeIsOverride) })) });
 }));
 adminRouter.post("/delivery-areas/state", asyncHandler(async (request, response) => {
-  const parsed = z.object({ state: z.string().trim().min(2).max(100), fee: z.number().min(0), areas: z.array(z.string().trim().min(1).max(100)).min(1).max(100) }).strict().safeParse(request.body);
+  const parsed = z.object({ state: z.string().trim().min(2).max(100), fee: z.number().min(0), carDeliveryFeeMin: z.number().min(0).optional(), carDeliveryFeeMax: z.number().min(0).optional(), areas: z.array(z.string().trim().min(1).max(100)).min(1).max(100) }).strict().refine((value) => (value.carDeliveryFeeMin === undefined) === (value.carDeliveryFeeMax === undefined) && (value.carDeliveryFeeMin === undefined || value.carDeliveryFeeMax! >= value.carDeliveryFeeMin), "Enter a valid estimated fee range.").safeParse(request.body);
   if (!parsed.success) throw new HttpError(400, "INVALID_DELIVERY_STATE", "Choose a state and enter a valid default delivery fee.");
   const { state, fee, areas } = parsed.data;
+  if (parsed.data.carDeliveryFeeMin !== undefined && parsed.data.carDeliveryFeeMax !== undefined) {
+    await DeliveryState.findOneAndUpdate({ stateOrTerritory: state }, { $set: { stateOrTerritory: state, carDeliveryFeeMinKobo: toKobo(parsed.data.carDeliveryFeeMin), carDeliveryFeeMaxKobo: toKobo(parsed.data.carDeliveryFeeMax) } }, { upsert: true, new: true, setDefaultsOnInsert: true });
+  }
   const locations = [...new Map(areas.map((name) => [name.toLocaleLowerCase(), name])).values()];
   await DeliveryArea.bulkWrite(locations.map((name) => ({
     updateOne: {
       filter: { stateOrTerritory: state, normalizedName: name.toLocaleLowerCase() },
-      update: { $set: { city: state, stateOrTerritory: state }, $setOnInsert: { name, normalizedName: name.toLocaleLowerCase(), feeKobo: toKobo(fee), deliverable: true } },
+      update: { $set: { city: state, stateOrTerritory: state }, $setOnInsert: { name, normalizedName: name.toLocaleLowerCase(), feeKobo: toKobo(fee), deliverable: true, carDeliveryRangeIsOverride: false } },
       upsert: true,
     },
   })), { ordered: false });
   const savedAreas = await DeliveryArea.find({ stateOrTerritory: state }).sort({ name: 1 });
-  response.status(201).json({ data: { state, areas: savedAreas.map((area) => ({ id: area.id, city: state, stateOrTerritory: state, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable })) } });
+  const stateCarRange = await DeliveryState.findOne({ stateOrTerritory: state });
+  response.status(201).json({ data: { state, carDeliveryFeeMin: stateCarRange?.carDeliveryFeeMinKobo == null ? null : toNaira(stateCarRange.carDeliveryFeeMinKobo), carDeliveryFeeMax: stateCarRange?.carDeliveryFeeMaxKobo == null ? null : toNaira(stateCarRange.carDeliveryFeeMaxKobo), areas: savedAreas.map((area) => ({ id: area.id, city: state, stateOrTerritory: state, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable, carDeliveryFeeMin: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMinKobo != null ? toNaira(area.carDeliveryFeeMinKobo) : null, carDeliveryFeeMax: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMaxKobo != null ? toNaira(area.carDeliveryFeeMaxKobo) : null, carDeliveryRangeIsOverride: Boolean(area.carDeliveryRangeIsOverride) })) } });
+}));
+adminRouter.patch("/delivery-areas/state/:state/car-delivery-range", asyncHandler(async (request, response) => {
+  const parsed = z.object({ carDeliveryFeeMin: z.number().min(0).optional(), carDeliveryFeeMax: z.number().min(0).optional(), clearCarDeliveryRange: z.boolean().optional() }).strict().refine((value) => value.clearCarDeliveryRange ? value.carDeliveryFeeMin === undefined && value.carDeliveryFeeMax === undefined : value.carDeliveryFeeMin !== undefined && value.carDeliveryFeeMax !== undefined && value.carDeliveryFeeMax >= value.carDeliveryFeeMin, "Enter a valid estimated fee range.").safeParse(request.body);
+  if (!parsed.success) throw new HttpError(400, "INVALID_CAR_DELIVERY_RANGE", "Enter a valid estimated fee range.");
+  const state = String(request.params.state).trim();
+  const stateUpdate = parsed.data.clearCarDeliveryRange
+    ? { $set: { stateOrTerritory: state }, $unset: { carDeliveryFeeMinKobo: 1, carDeliveryFeeMaxKobo: 1 } }
+    : { $set: { stateOrTerritory: state, carDeliveryFeeMinKobo: toKobo(parsed.data.carDeliveryFeeMin!), carDeliveryFeeMaxKobo: toKobo(parsed.data.carDeliveryFeeMax!) } };
+  const saved = await DeliveryState.findOneAndUpdate({ stateOrTerritory: state }, stateUpdate, { upsert: true, new: true, setDefaultsOnInsert: true });
+  response.json({ data: { state, carDeliveryFeeMin: saved.carDeliveryFeeMinKobo == null ? null : toNaira(saved.carDeliveryFeeMinKobo), carDeliveryFeeMax: saved.carDeliveryFeeMaxKobo == null ? null : toNaira(saved.carDeliveryFeeMaxKobo) } });
 }));
 adminRouter.post("/delivery-areas", asyncHandler(async (request, response) => {
   const parsed = z.object({ city: z.enum(["Lagos", "Abuja"]), name: z.string().trim().min(2).max(100), fee: z.number().min(0) }).safeParse(request.body);
@@ -389,13 +406,26 @@ adminRouter.post("/delivery-areas", asyncHandler(async (request, response) => {
   response.status(201).json({ data: { id: area.id, city: area.stateOrTerritory, stateOrTerritory: area.stateOrTerritory, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable } });
 }));
 adminRouter.patch("/delivery-areas/:id", asyncHandler(async (request, response) => {
-  const parsed = z.object({ name: z.string().trim().min(2).max(100).optional(), fee: z.number().min(0).optional(), deliverable: z.boolean().optional() }).strict().safeParse(request.body);
+  const parsed = z.object({ name: z.string().trim().min(2).max(100).optional(), fee: z.number().min(0).optional(), deliverable: z.boolean().optional(), carDeliveryFeeMin: z.number().min(0).optional(), carDeliveryFeeMax: z.number().min(0).optional(), useStateCarDeliveryRange: z.boolean().optional() }).strict().refine((value) => value.useStateCarDeliveryRange ? value.carDeliveryFeeMin === undefined && value.carDeliveryFeeMax === undefined : (value.carDeliveryFeeMin === undefined) === (value.carDeliveryFeeMax === undefined) && (value.carDeliveryFeeMin === undefined || value.carDeliveryFeeMax! >= value.carDeliveryFeeMin), "Enter a valid estimated fee range.").safeParse(request.body);
   if (!parsed.success) throw new HttpError(400, "INVALID_DELIVERY_AREA", "Check the delivery area details.");
-  const update = { ...parsed.data, ...(parsed.data.name ? { normalizedName: parsed.data.name.toLowerCase() } : {}), ...(parsed.data.fee === undefined ? {} : { feeKobo: toKobo(parsed.data.fee) }) };
+  const update: Record<string, unknown> = { ...parsed.data, ...(parsed.data.name ? { normalizedName: parsed.data.name.toLowerCase() } : {}), ...(parsed.data.fee === undefined ? {} : { feeKobo: toKobo(parsed.data.fee) }) };
   delete (update as Record<string, unknown>).fee;
-  const area = await DeliveryArea.findByIdAndUpdate(request.params.id, { $set: update }, { new: true, runValidators: true });
+  delete update.carDeliveryFeeMin;
+  delete update.carDeliveryFeeMax;
+  delete update.useStateCarDeliveryRange;
+  const unset: Record<string, number> = {};
+  if (parsed.data.useStateCarDeliveryRange) {
+    update.carDeliveryRangeIsOverride = false;
+    unset.carDeliveryFeeMinKobo = 1;
+    unset.carDeliveryFeeMaxKobo = 1;
+  } else if (parsed.data.carDeliveryFeeMin !== undefined && parsed.data.carDeliveryFeeMax !== undefined) {
+    update.carDeliveryFeeMinKobo = toKobo(parsed.data.carDeliveryFeeMin);
+    update.carDeliveryFeeMaxKobo = toKobo(parsed.data.carDeliveryFeeMax);
+    update.carDeliveryRangeIsOverride = true;
+  }
+  const area = await DeliveryArea.findByIdAndUpdate(request.params.id, { $set: update, ...(Object.keys(unset).length ? { $unset: unset } : {}) }, { new: true, runValidators: true });
   if (!area) throw new HttpError(404, "DELIVERY_AREA_NOT_FOUND", "Delivery area not found.");
-  response.json({ data: { id: area.id, city: area.stateOrTerritory, stateOrTerritory: area.stateOrTerritory, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable } });
+  response.json({ data: { id: area.id, city: area.stateOrTerritory, stateOrTerritory: area.stateOrTerritory, name: area.name, fee: toNaira(area.feeKobo), deliverable: area.deliverable, carDeliveryFeeMin: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMinKobo != null ? toNaira(area.carDeliveryFeeMinKobo) : null, carDeliveryFeeMax: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMaxKobo != null ? toNaira(area.carDeliveryFeeMaxKobo) : null, carDeliveryRangeIsOverride: Boolean(area.carDeliveryRangeIsOverride) } });
 }));
 adminRouter.delete("/delivery-areas/:id", asyncHandler(async (request, response) => {
   const area = await DeliveryArea.findByIdAndUpdate(request.params.id, { $set: { deliverable: false } });

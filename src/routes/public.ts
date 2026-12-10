@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { Product, Category, AddOn, DeliveryArea, Announcement, Review, Promotion, StoreSettings } from "../models/index.js";
+import { Product, Category, AddOn, DeliveryArea, DeliveryState, Announcement, Review, Promotion, StoreSettings } from "../models/index.js";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 
 export const publicRouter = Router();
@@ -12,6 +12,7 @@ function productDto(product: any) {
     id: item.id,
     name: item.name,
     price: naira(item.priceKobo),
+    requiresCarDelivery: Boolean(item.requiresCarDelivery),
   })) : [];
   return {
     id: product.id,
@@ -33,7 +34,7 @@ function productDto(product: any) {
 publicRouter.get("/products", asyncHandler(async (_request, response) => {
   const products = await Product.find({ status: "published" })
     .populate("categoryId", "name slug")
-    .populate("addOnIds", "name priceKobo active")
+    .populate("addOnIds", "name priceKobo active requiresCarDelivery")
     .sort({ updatedAt: -1 });
   response.json({ data: products.map(productDto) });
 }));
@@ -41,7 +42,7 @@ publicRouter.get("/products", asyncHandler(async (_request, response) => {
 publicRouter.get("/products/:slug", asyncHandler(async (request, response) => {
   const product = await Product.findOne({ slug: request.params.slug, status: "published" })
     .populate("categoryId", "name slug")
-    .populate("addOnIds", "name priceKobo active");
+    .populate("addOnIds", "name priceKobo active requiresCarDelivery");
   if (!product) {
     response.status(404).json({ error: { code: "PRODUCT_NOT_FOUND", message: "This bouquet is not available." } });
     return;
@@ -55,13 +56,26 @@ publicRouter.get("/categories", asyncHandler(async (_request, response) => {
 }));
 
 publicRouter.get("/delivery-areas", asyncHandler(async (_request, response) => {
-  const areas = await DeliveryArea.find({ deliverable: true }).sort({ city: 1, name: 1 }).select("city stateOrTerritory name feeKobo");
+  const areas = await DeliveryArea.find({ deliverable: true }).sort({ city: 1, name: 1 }).select("city stateOrTerritory name feeKobo carDeliveryFeeMinKobo carDeliveryFeeMaxKobo carDeliveryRangeIsOverride");
+  const stateNames = [...new Set(areas.map((area: any) => area.stateOrTerritory || area.city))];
+  const states = await DeliveryState.find({ stateOrTerritory: { $in: stateNames } });
+  const stateRanges = new Map(states.map((state: any) => [state.stateOrTerritory, state]));
   response.json({ data: areas.map((area) => ({
     id: area.id,
     city: area.stateOrTerritory,
     stateOrTerritory: area.stateOrTerritory,
     name: area.name,
     fee: naira(area.feeKobo),
+    carDeliveryFeeMin: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMinKobo != null
+      ? naira(area.carDeliveryFeeMinKobo)
+      : stateRanges.get(area.stateOrTerritory || area.city)?.carDeliveryFeeMinKobo == null
+        ? null
+        : naira(stateRanges.get(area.stateOrTerritory || area.city).carDeliveryFeeMinKobo),
+    carDeliveryFeeMax: area.carDeliveryRangeIsOverride && area.carDeliveryFeeMaxKobo != null
+      ? naira(area.carDeliveryFeeMaxKobo)
+      : stateRanges.get(area.stateOrTerritory || area.city)?.carDeliveryFeeMaxKobo == null
+        ? null
+        : naira(stateRanges.get(area.stateOrTerritory || area.city).carDeliveryFeeMaxKobo),
   })) });
 }));
 

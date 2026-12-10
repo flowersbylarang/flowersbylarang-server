@@ -6,7 +6,7 @@ import { z } from "zod";
 import { Resend } from "resend";
 import { env } from "../config/env.js";
 import { makeReference, hashSecret } from "../lib/reference.js";
-import { AddOn, CustomBouquetRequest, DeliveryArea, Order, PaymentAttempt, PaymentWebhookEvent, Product, Promotion, StoreSettings } from "../models/index.js";
+import { AddOn, CustomBouquetRequest, DeliveryArea, DeliveryState, Order, PaymentAttempt, PaymentWebhookEvent, Product, Promotion, StoreSettings } from "../models/index.js";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { HttpError } from "../middleware/errorHandler.js";
 import { notifyAdmins } from "../services/notifications.js";
@@ -15,6 +15,7 @@ export const paymentRouter = Router();
 
 const phoneSchema = z.string().trim().regex(/^\+?[0-9]{7,15}$/);
 const dateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const requiresCarDeliveryForSize = (name: string) => ["large", "xl", "extra large"].includes(name.trim().toLowerCase());
 const checkoutSchema = z.object({
   customer: z.object({ name: z.string().trim().min(2).max(120), email: z.string().email().max(254), phone: phoneSchema }).strict(),
   items: z.array(z.object({ productId: z.string().min(1), sizeId: z.string().min(1), addOnIds: z.array(z.string()).max(10).default([]), quantity: z.number().int().min(1).max(20) }).strict()).min(1).max(30),
@@ -46,6 +47,7 @@ async function priceLine(item: z.infer<typeof checkoutSchema>["items"][number]) 
   const addOns = uniqueAddOnIds.length ? await AddOn.find({ _id: { $in: uniqueAddOnIds }, active: true }) : [];
   if (addOns.length !== uniqueAddOnIds.length) throw new HttpError(400, "ADD_ON_UNAVAILABLE", "A selected extra is no longer available.");
   const addOnTotal = addOns.reduce((sum, addOn) => sum + addOn.priceKobo, 0);
+  const requiresCarDelivery = requiresCarDeliveryForSize(size.name) || addOns.some((addOn) => Boolean(addOn.requiresCarDelivery));
   const baseSubtotal = (size.priceKobo + addOnTotal) * item.quantity;
   const now = new Date();
   const promotions = await Promotion.find({ productId: product._id, active: true, startsAt: { $lte: now }, endsAt: { $gte: now } });
@@ -69,11 +71,12 @@ async function priceLine(item: z.infer<typeof checkoutSchema>["items"][number]) 
       sizeName: size.name,
       quantity: item.quantity,
       unitPriceKobo: size.priceKobo,
-      addOns: addOns.map((addOn) => ({ addOnId: addOn._id, name: addOn.name, unitPriceKobo: addOn.priceKobo })),
+      addOns: addOns.map((addOn) => ({ addOnId: addOn._id, name: addOn.name, unitPriceKobo: addOn.priceKobo, requiresCarDelivery: Boolean(addOn.requiresCarDelivery) })),
       ...(promotion ? { promotion: { promotionId: promotion._id, name: promotion.name, discountKobo: discountPerUnit } } : {}),
       lineSubtotalKobo: baseSubtotal,
       lineDiscountKobo,
     },
+    requiresCarDelivery,
   };
 }
 
@@ -106,20 +109,38 @@ paymentRouter.post("/orders", asyncHandler(async (request, response) => {
   if (parsed.data.preferredDate < today) throw new HttpError(400, "DATE_IN_PAST", "Choose today or a future date.");
 
   const settings = await StoreSettings.findOne({ key: "store" });
+  const priced = await Promise.all(parsed.data.items.map(priceLine));
+  const requiresCarDelivery = parsed.data.fulfillment === "delivery" && priced.some((item) => item.requiresCarDelivery);
   let deliverySnapshot: Record<string, unknown> = { feeKobo: 0 };
   let deliveryFeeKobo = 0;
+  let estimatedFeeMinKobo: number | undefined;
+  let estimatedFeeMaxKobo: number | undefined;
   if (parsed.data.fulfillment === "delivery") {
     if (!parsed.data.deliveryAreaId || !parsed.data.address) throw new HttpError(400, "DELIVERY_DETAILS_REQUIRED", "Choose a delivery area and enter an address.");
     const area = await DeliveryArea.findOne({ _id: parsed.data.deliveryAreaId, deliverable: true });
     if (!area) throw new HttpError(400, "AREA_UNAVAILABLE", "Delivery is not available in the selected area.");
-    deliveryFeeKobo = area.feeKobo;
-    deliverySnapshot = { city: area.stateOrTerritory, areaId: area._id, areaName: area.name, address: parsed.data.address, feeKobo: area.feeKobo };
+    if (requiresCarDelivery) {
+      const stateRange = await DeliveryState.findOne({ stateOrTerritory: area.stateOrTerritory || area.city });
+      estimatedFeeMinKobo = area.carDeliveryRangeIsOverride ? area.carDeliveryFeeMinKobo : stateRange?.carDeliveryFeeMinKobo;
+      estimatedFeeMaxKobo = area.carDeliveryRangeIsOverride ? area.carDeliveryFeeMaxKobo : stateRange?.carDeliveryFeeMaxKobo;
+    } else {
+      deliveryFeeKobo = area.feeKobo;
+    }
+    deliverySnapshot = {
+      city: area.stateOrTerritory,
+      areaId: area._id,
+      areaName: area.name,
+      address: parsed.data.address,
+      feeKobo: deliveryFeeKobo,
+      requiresCarDelivery,
+      ...(estimatedFeeMinKobo == null ? {} : { estimatedFeeMinKobo }),
+      ...(estimatedFeeMaxKobo == null ? {} : { estimatedFeeMaxKobo }),
+    };
   } else {
     if (!settings?.address) throw new HttpError(503, "PICKUP_UNAVAILABLE", "Shop pickup details are not configured yet.");
     deliverySnapshot = { pickupAddress: settings.address, feeKobo: 0 };
   }
 
-  const priced = await Promise.all(parsed.data.items.map(priceLine));
   const itemsSubtotalKobo = priced.reduce((sum, item) => sum + item.subtotalKobo, 0);
   const discountKobo = priced.reduce((sum, item) => sum + item.discountKobo, 0);
   const totalKobo = itemsSubtotalKobo - discountKobo + deliveryFeeKobo;
@@ -266,10 +287,22 @@ function buildPaymentNotificationEmail(order: any, attempt: any) {
   const method = attempt.method === "bank_transfer" ? "Bank transfer" : attempt.method === "card" ? "Card" : attempt.providerChannel || "Paystack";
   const orderTotal = formatNaira(order.amounts.totalKobo);
   const customerPaid = formatNaira(attempt.customerPaidKobo ?? order.amounts.totalKobo);
+  const carDeliveryRequired = Boolean(order.delivery?.requiresCarDelivery);
+  const carDeliveryEstimate = order.delivery?.estimatedFeeMinKobo != null && order.delivery?.estimatedFeeMaxKobo != null
+    ? `${formatNaira(order.delivery.estimatedFeeMinKobo)}–${formatNaira(order.delivery.estimatedFeeMaxKobo)}`
+    : "Not configured";
+  const deliveryChargeLabel = isPickup ? "Pickup" : carDeliveryRequired ? "Car delivery (paid later)" : "Delivery";
+  const deliveryChargeAmount = carDeliveryRequired ? "Not collected online" : formatNaira(order.amounts.deliveryFeeKobo);
+  const carDeliveryText = carDeliveryRequired
+    ? `CAR DELIVERY REQUIRED — ${carDeliveryEstimate} estimate, not included in payment. Contact the customer via WhatsApp to confirm the exact fee.`
+    : "";
+  const carDeliveryHtml = carDeliveryRequired
+    ? `<p style="margin:16px 0 0;padding:12px;background:#fff4e8;border-radius:8px;color:#8c5a1d;font-size:13px;line-height:1.6"><strong>Car rider required.</strong> Estimated fee ${safe(carDeliveryEstimate)} is not included in the online payment. Contact the customer via WhatsApp to confirm the exact amount.</p>`
+    : "";
   const fee = attempt.gatewayFeeKobo == null ? "" : `<tr><td style="padding:6px 0;color:#687772">Paystack processing fee</td><td align="right" style="padding:6px 0">${formatNaira(attempt.gatewayFeeKobo)}</td></tr>`;
   const feeText = attempt.gatewayFeeKobo == null ? "" : `Paystack processing fee: ${formatNaira(attempt.gatewayFeeKobo)}\n`;
   const customerNote = order.customerNote?.trim();
-  const html = `<!doctype html><html><body style="margin:0;background:#f5f6f3;font-family:Arial,Helvetica,sans-serif;color:#173b39"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:28px 12px;background:#f5f6f3"><tr><td align="center"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#fff;border:1px solid #e3e9e4;border-radius:16px;overflow:hidden"><tr><td style="padding:24px 28px;background:#07555a;color:#fff"><p style="margin:0 0 8px;font-size:11px;font-weight:bold;letter-spacing:1.4px;text-transform:uppercase;color:#d5e7df">Payment confirmed · ${safe(paidAt)}</p><h1 style="margin:0;font-family:Georgia,serif;font-size:27px;font-weight:normal">New paid order</h1><p style="margin:8px 0 0;font-size:14px;color:#e5efea">Reference <strong>${safe(order.reference)}</strong></p></td></tr><tr><td style="padding:24px 28px"><h2 style="margin:0 0 12px;font-size:16px">Order items</h2><table role="presentation" width="100%" cellspacing="0" cellpadding="0">${itemLines.map((line: { html: string }) => line.html).join("")}</table><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:14px"><tr><td style="padding:6px 0;color:#687772">Items subtotal</td><td align="right" style="padding:6px 0">${formatNaira(order.amounts.itemsSubtotalKobo)}</td></tr><tr><td style="padding:6px 0;color:#687772">Discount</td><td align="right" style="padding:6px 0">−${formatNaira(order.amounts.discountKobo)}</td></tr><tr><td style="padding:6px 0;color:#687772">${isPickup ? "Pickup" : "Delivery"}</td><td align="right" style="padding:6px 0">${formatNaira(order.amounts.deliveryFeeKobo)}</td></tr><tr><td style="padding:10px 0;border-top:1px solid #dfe6e1;font-weight:bold">Order total</td><td align="right" style="padding:10px 0;border-top:1px solid #dfe6e1;font-weight:bold">${orderTotal}</td></tr><tr><td style="padding:6px 0;color:#687772">Customer paid via ${safe(method)}</td><td align="right" style="padding:6px 0">${customerPaid}</td></tr>${fee}</table><h2 style="margin:24px 0 10px;font-size:16px">Customer</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.8"><strong>${safe(order.customer.name)}</strong><br><a href="mailto:${encodeURIComponent(order.customer.email)}" style="color:#07555a">${safe(order.customer.email)}</a><br><a href="tel:${encodeURIComponent(order.customer.phone)}" style="color:#07555a">${safe(order.customer.phone)}</a></p><h2 style="margin:24px 0 10px;font-size:16px">${isPickup ? "Pickup" : "Delivery"}</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.8">${safe(fulfillmentDetails || (isPickup ? "Pickup address not recorded" : "Delivery address not recorded"))}<br>Preferred date: <strong>${safe(order.preferredDate)}</strong></p>${customerNote ? `<h2 style="margin:24px 0 8px;font-size:16px">Customer note</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.7">${safe(customerNote)}</p>` : ""}<p style="margin:24px 0 0;padding-top:16px;border-top:1px solid #e7ece8;color:#687772;font-size:12px;line-height:1.6">This payment was confirmed by Paystack. The order is now ready for the team to process.</p></td></tr></table></td></tr></table></body></html>`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f5f6f3;font-family:Arial,Helvetica,sans-serif;color:#173b39"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:28px 12px;background:#f5f6f3"><tr><td align="center"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#fff;border:1px solid #e3e9e4;border-radius:16px;overflow:hidden"><tr><td style="padding:24px 28px;background:#07555a;color:#fff"><p style="margin:0 0 8px;font-size:11px;font-weight:bold;letter-spacing:1.4px;text-transform:uppercase;color:#d5e7df">Payment confirmed · ${safe(paidAt)}</p><h1 style="margin:0;font-family:Georgia,serif;font-size:27px;font-weight:normal">New paid order</h1><p style="margin:8px 0 0;font-size:14px;color:#e5efea">Reference <strong>${safe(order.reference)}</strong></p></td></tr><tr><td style="padding:24px 28px"><h2 style="margin:0 0 12px;font-size:16px">Order items</h2><table role="presentation" width="100%" cellspacing="0" cellpadding="0">${itemLines.map((line: { html: string }) => line.html).join("")}</table><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:14px"><tr><td style="padding:6px 0;color:#687772">Items subtotal</td><td align="right" style="padding:6px 0">${formatNaira(order.amounts.itemsSubtotalKobo)}</td></tr><tr><td style="padding:6px 0;color:#687772">Discount</td><td align="right" style="padding:6px 0">−${formatNaira(order.amounts.discountKobo)}</td></tr><tr><td style="padding:6px 0;color:#687772">${deliveryChargeLabel}</td><td align="right" style="padding:6px 0">${deliveryChargeAmount}</td></tr><tr><td style="padding:10px 0;border-top:1px solid #dfe6e1;font-weight:bold">Order total</td><td align="right" style="padding:10px 0;border-top:1px solid #dfe6e1;font-weight:bold">${orderTotal}</td></tr><tr><td style="padding:6px 0;color:#687772">Customer paid via ${safe(method)}</td><td align="right" style="padding:6px 0">${customerPaid}</td></tr>${fee}</table><h2 style="margin:24px 0 10px;font-size:16px">Customer</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.8"><strong>${safe(order.customer.name)}</strong><br><a href="mailto:${encodeURIComponent(order.customer.email)}" style="color:#07555a">${safe(order.customer.email)}</a><br><a href="tel:${encodeURIComponent(order.customer.phone)}" style="color:#07555a">${safe(order.customer.phone)}</a></p><h2 style="margin:24px 0 10px;font-size:16px">${isPickup ? "Pickup" : "Delivery"}</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.8">${safe(fulfillmentDetails || (isPickup ? "Pickup address not recorded" : "Delivery address not recorded"))}<br>Preferred date: <strong>${safe(order.preferredDate)}</strong></p>${carDeliveryHtml}${customerNote ? `<h2 style="margin:24px 0 8px;font-size:16px">Customer note</h2><p style="margin:0;color:#42564f;font-size:14px;line-height:1.7">${safe(customerNote)}</p>` : ""}<p style="margin:24px 0 0;padding-top:16px;border-top:1px solid #e7ece8;color:#687772;font-size:12px;line-height:1.6">This payment was confirmed by Paystack. The order is now ready for the team to process.</p></td></tr></table></td></tr></table></body></html>`;
   const text = [
     `PAYMENT CONFIRMED — ${order.reference}`,
     `Paid at: ${paidAt}`,
@@ -279,7 +312,8 @@ function buildPaymentNotificationEmail(order: any, attempt: any) {
     "",
     `Items subtotal: ${formatNaira(order.amounts.itemsSubtotalKobo)}`,
     `Discount: ${formatNaira(order.amounts.discountKobo)}`,
-    `${isPickup ? "Pickup" : "Delivery"}: ${formatNaira(order.amounts.deliveryFeeKobo)}`,
+    `${deliveryChargeLabel}: ${deliveryChargeAmount}`,
+    carDeliveryText,
     `Order total: ${orderTotal}`,
     `Customer paid via ${method}: ${customerPaid}`,
     feeText.trim(),

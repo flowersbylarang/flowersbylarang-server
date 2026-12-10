@@ -14,6 +14,7 @@ const addOnSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true, maxlength: 100 },
   slug: { type: String, required: true, lowercase: true, trim: true, unique: true },
   priceKobo: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  requiresCarDelivery: { type: Boolean, default: false },
   active: { type: Boolean, default: true, index: true },
   archivedAt: { type: Date },
 }, { timestamps: true });

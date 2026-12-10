@@ -1,6 +1,6 @@
 export { AdminUser } from "./AdminUser.js";
 export { AddOn, Category, Product } from "./Catalog.js";
-export { DeliveryArea } from "./DeliveryArea.js";
+export { DeliveryArea, DeliveryState } from "./DeliveryArea.js";
 export { Order, PaymentAttempt, PaymentWebhookEvent } from "./Commerce.js";
 export {
   AdminNotification,

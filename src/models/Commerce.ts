@@ -10,6 +10,7 @@ const addOnSnapshotSchema = new mongoose.Schema({
   addOnId: { type: mongoose.Schema.Types.ObjectId, ref: "AddOn", default: null },
   name: { type: String, required: true },
   unitPriceKobo: { type: Number, required: true, min: 0 },
+  requiresCarDelivery: { type: Boolean, default: false },
 }, { _id: false });
 
 const orderItemSchema = new mongoose.Schema({
@@ -35,6 +36,9 @@ const deliverySnapshotSchema = new mongoose.Schema({
   areaName: { type: String },
   address: { type: String },
   feeKobo: { type: Number, min: 0, default: 0 },
+  requiresCarDelivery: { type: Boolean, default: false },
+  estimatedFeeMinKobo: { type: Number, min: 0 },
+  estimatedFeeMaxKobo: { type: Number, min: 0 },
   pickupAddress: { type: String },
 }, { _id: false });
 
