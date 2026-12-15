@@ -193,11 +193,11 @@ paymentRouter.get("/custom-quotes/:token", asyncHandler(async (request, response
   const tokenHash = hashSecret(String(request.params.token));
   const customRequest = await CustomBouquetRequest.findOne({ "quote.tokenHash": tokenHash, "quote.expiresAt": { $gt: new Date() }, status: "quoted" }).select("reference customer requestedFlowers notes fulfillment delivery preferredDate quote");
   if (!customRequest) throw new HttpError(404, "QUOTE_UNAVAILABLE", "This quote has expired or is no longer available.");
-  let deliveryFeeKobo = 0;
+  let deliveryFeeKobo = customRequest.quote.deliveryFeeKobo ?? 0;
   if (customRequest.fulfillment === "delivery") {
     const area = await DeliveryArea.findOne({ _id: customRequest.delivery?.areaId, deliverable: true });
     if (!area) throw new HttpError(409, "AREA_UNAVAILABLE", "Delivery is no longer available for this area.");
-    deliveryFeeKobo = area.feeKobo;
+    if (customRequest.quote.deliveryFeeKobo == null) deliveryFeeKobo = area.feeKobo;
   }
   response.json({ data: { reference: customRequest.reference, requestedFlowers: customRequest.requestedFlowers, notes: customRequest.notes, fulfillment: customRequest.fulfillment, delivery: customRequest.delivery, preferredDate: customRequest.preferredDate, bouquetAmountKobo: customRequest.quote.bouquetAmountKobo, deliveryFeeKobo, totalKobo: customRequest.quote.bouquetAmountKobo + deliveryFeeKobo, expiresAt: customRequest.quote.expiresAt } });
 }));
@@ -208,12 +208,12 @@ paymentRouter.post("/custom-quotes/:token/accept", asyncHandler(async (request, 
   const customRequest = await CustomBouquetRequest.findOne({ "quote.tokenHash": tokenHash, "quote.expiresAt": { $gt: new Date() }, status: "quoted" });
   if (!customRequest) throw new HttpError(404, "QUOTE_UNAVAILABLE", "This quote has expired or is no longer available.");
   let deliverySnapshot: Record<string, unknown>;
-  let deliveryFeeKobo = 0;
+  let deliveryFeeKobo = customRequest.quote.deliveryFeeKobo ?? 0;
   if (customRequest.fulfillment === "delivery") {
     const area = await DeliveryArea.findOne({ _id: customRequest.delivery?.areaId, deliverable: true });
     if (!area) throw new HttpError(409, "AREA_UNAVAILABLE", "Delivery is no longer available for this area.");
-    deliveryFeeKobo = area.feeKobo;
-    deliverySnapshot = { city: area.stateOrTerritory, areaId: area._id, areaName: area.name, address: customRequest.delivery.address, feeKobo: area.feeKobo };
+    if (customRequest.quote.deliveryFeeKobo == null) deliveryFeeKobo = area.feeKobo;
+    deliverySnapshot = { city: area.stateOrTerritory, areaId: area._id, areaName: area.name, address: customRequest.delivery.address, feeKobo: deliveryFeeKobo };
   } else {
     const settings = await StoreSettings.findOne({ key: "store" });
     if (!settings?.address) throw new HttpError(503, "PICKUP_UNAVAILABLE", "Shop pickup details are not configured yet.");

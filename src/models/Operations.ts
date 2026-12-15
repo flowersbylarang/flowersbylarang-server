@@ -31,6 +31,7 @@ const customBouquetRequestSchema = new mongoose.Schema({
   status: { type: String, enum: ["new", "reviewing", "quoted", "accepted", "paid", "closed", "expired"], default: "new", index: true },
   quote: {
     bouquetAmountKobo: { type: Number, min: 1, validate: Number.isSafeInteger },
+    deliveryFeeKobo: { type: Number, min: 0, default: 0, validate: Number.isSafeInteger },
     version: { type: Number, min: 1 },
     issuedAt: { type: Date },
     expiresAt: { type: Date },
