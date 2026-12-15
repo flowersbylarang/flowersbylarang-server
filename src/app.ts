@@ -51,6 +51,7 @@ app.use(session({
 
 const submitLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 15, standardHeaders: "draft-8", legacyHeaders: false });
 const paymentLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: "draft-8", legacyHeaders: false });
+const orderReadLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 120, standardHeaders: "draft-8", legacyHeaders: false });
 
 app.get("/health", (_request, response) => {
   const connected = mongoose.connection.readyState === 1;
@@ -64,7 +65,10 @@ app.use("/api/enquiries", submitLimiter);
 app.use("/api/reviews", submitLimiter);
 app.use("/api/custom-quotes", paymentLimiter);
 app.use("/api", intakeRouter);
-app.use("/api/orders", paymentLimiter);
+app.use("/api/orders", (request, response, next) => {
+  if (request.method === "GET") return orderReadLimiter(request, response, next);
+  return paymentLimiter(request, response, next);
+});
 app.use("/api", paymentRouter);
 
 app.use(notFoundHandler);

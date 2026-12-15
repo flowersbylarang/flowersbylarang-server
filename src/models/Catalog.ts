@@ -45,7 +45,6 @@ const productSchema = new mongoose.Schema({
   status: { type: String, enum: ["draft", "published", "archived"], default: "draft", index: true },
   archivedAt: { type: Date },
 }, { timestamps: true });
-productSchema.index({ slug: 1 }, { unique: true });
 productSchema.index({ status: 1, categoryId: 1, updatedAt: -1 });
 
 export const Category = (mongoose.models.Category ?? mongoose.model("Category", categorySchema)) as unknown as Model<any>;
