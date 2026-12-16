@@ -90,7 +90,6 @@ async function initializePaystack(input: { email: string; amountKobo: number; re
       currency: "NGN",
       reference: input.reference,
       callback_url: input.callbackUrl,
-      channels: ["card", "bank_transfer"],
       metadata: { order_reference: input.reference },
     }),
   });
